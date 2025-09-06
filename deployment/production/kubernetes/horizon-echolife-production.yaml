@@ -1,0 +1,611 @@
+# Horizon EchoLife Production Deployment - HIPAA Compliant
+# Kubernetes Deployment Manifest for Clinical Pilot
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: horizon-echolife-prod
+  labels:
+    environment: production
+    compliance: hipaa
+    version: v1.0
+
+---
+# ConfigMap for application configuration
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: echolife-config
+  namespace: horizon-echolife-prod
+data:
+  ENVIRONMENT: "production"
+  LOG_LEVEL: "INFO"
+  HIPAA_COMPLIANCE_MODE: "true"
+  ENCRYPTION_REQUIRED: "true"
+  AUDIT_LOGGING: "enabled"
+  TLS_VERSION: "1.3"
+  SESSION_TIMEOUT: "3600"
+  MAX_LOGIN_ATTEMPTS: "3"
+  PASSWORD_POLICY: "strong"
+
+---
+# Secret for sensitive configuration
+apiVersion: v1
+kind: Secret
+metadata:
+  name: echolife-secrets
+  namespace: horizon-echolife-prod
+type: Opaque
+data:
+  DATABASE_URL: # Base64 encoded - replace with actual encrypted connection string
+  REDIS_URL: # Base64 encoded - replace with actual Redis connection
+  JWT_SECRET: # Base64 encoded - replace with actual JWT secret
+  ENCRYPTION_KEY: # Base64 encoded - replace with actual encryption key
+  ML_MODEL_ACCESS_TOKEN: # Base64 encoded - replace with actual token
+
+---
+# Persistent Volume Claim for secure data storage
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: echolife-data-pvc
+  namespace: horizon-echolife-prod
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: encrypted-gp3  # Use encrypted storage class
+  resources:
+    requests:
+      storage: 100Gi
+
+---
+# Deployment for FastAPI Backend
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echolife-backend
+  namespace: horizon-echolife-prod
+  labels:
+    app: echolife-backend
+    tier: backend
+    environment: production
+spec:
+  replicas: 3  # High availability
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app: echolife-backend
+  template:
+    metadata:
+      labels:
+        app: echolife-backend
+        tier: backend
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+      serviceAccountName: echolife-backend-sa
+      containers:
+      - name: backend
+        image: horizonecholife/backend:v1.0-prod
+        imagePullPolicy: Always
+        ports:
+        - containerPort: 8000
+          name: http
+        - containerPort: 8080
+          name: metrics
+        env:
+        - name: DATABASE_URL
+          valueFrom:
+            secretKeyRef:
+              name: echolife-secrets
+              key: DATABASE_URL
+        - name: REDIS_URL
+          valueFrom:
+            secretKeyRef:
+              name: echolife-secrets
+              key: REDIS_URL
+        - name: JWT_SECRET
+          valueFrom:
+            secretKeyRef:
+              name: echolife-secrets
+              key: JWT_SECRET
+        - name: ENCRYPTION_KEY
+          valueFrom:
+            secretKeyRef:
+              name: echolife-secrets
+              key: ENCRYPTION_KEY
+        envFrom:
+        - configMapRef:
+            name: echolife-config
+        resources:
+          requests:
+            memory: "2Gi"
+            cpu: "1"
+          limits:
+            memory: "4Gi"
+            cpu: "2"
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 30
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /ready
+            port: 8000
+          initialDelaySeconds: 5
+          periodSeconds: 5
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
+        - name: data-volume
+          mountPath: /app/data
+      volumes:
+      - name: tmp
+        emptyDir: {}
+      - name: data-volume
+        persistentVolumeClaim:
+          claimName: echolife-data-pvc
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            podAffinityTerm:
+              labelSelector:
+                matchExpressions:
+                - key: app
+                  operator: In
+                  values:
+                  - echolife-backend
+              topologyKey: kubernetes.io/hostname
+
+---
+# Deployment for ML Services
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echolife-ml-service
+  namespace: horizon-echolife-prod
+  labels:
+    app: echolife-ml-service
+    tier: ml
+    environment: production
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+  selector:
+    matchLabels:
+      app: echolife-ml-service
+  template:
+    metadata:
+      labels:
+        app: echolife-ml-service
+        tier: ml
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+      serviceAccountName: echolife-ml-sa
+      containers:
+      - name: ml-service
+        image: horizonecholife/ml-service:v1.0-prod
+        imagePullPolicy: Always
+        ports:
+        - containerPort: 8001
+          name: ml-http
+        env:
+        - name: ML_MODEL_ACCESS_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: echolife-secrets
+              key: ML_MODEL_ACCESS_TOKEN
+        envFrom:
+        - configMapRef:
+            name: echolife-config
+        resources:
+          requests:
+            memory: "4Gi"
+            cpu: "2"
+            nvidia.com/gpu: "1"
+          limits:
+            memory: "8Gi"
+            cpu: "4"
+            nvidia.com/gpu: "1"
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 8001
+          initialDelaySeconds: 60
+          periodSeconds: 30
+        readinessProbe:
+          httpGet:
+            path: /models/ready
+            port: 8001
+          initialDelaySeconds: 30
+          periodSeconds: 10
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
+        - name: model-cache
+          mountPath: /app/models
+      volumes:
+      - name: tmp
+        emptyDir: {}
+      - name: model-cache
+        emptyDir:
+          sizeLimit: 10Gi
+
+---
+# Frontend Deployment
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echolife-frontend
+  namespace: horizon-echolife-prod
+  labels:
+    app: echolife-frontend
+    tier: frontend
+    environment: production
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+  selector:
+    matchLabels:
+      app: echolife-frontend
+  template:
+    metadata:
+      labels:
+        app: echolife-frontend
+        tier: frontend
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+      serviceAccountName: echolife-frontend-sa
+      containers:
+      - name: frontend
+        image: horizonecholife/frontend:v1.0-prod
+        imagePullPolicy: Always
+        ports:
+        - containerPort: 3000
+          name: http
+        env:
+        - name: REACT_APP_API_URL
+          value: "https://api.horizonecholife.com"
+        - name: REACT_APP_ENVIRONMENT
+          value: "production"
+        resources:
+          requests:
+            memory: "512Mi"
+            cpu: "0.5"
+          limits:
+            memory: "1Gi"
+            cpu: "1"
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 3000
+          initialDelaySeconds: 30
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /
+            port: 3000
+          initialDelaySeconds: 5
+          periodSeconds: 5
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
+      volumes:
+      - name: tmp
+        emptyDir: {}
+
+---
+# Service Account for Backend
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: echolife-backend-sa
+  namespace: horizon-echolife-prod
+
+---
+# Service Account for ML Service
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: echolife-ml-sa
+  namespace: horizon-echolife-prod
+
+---
+# Service Account for Frontend
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: echolife-frontend-sa
+  namespace: horizon-echolife-prod
+
+---
+# RBAC Role for Backend
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  namespace: horizon-echolife-prod
+  name: echolife-backend-role
+rules:
+- apiGroups: [""]
+  resources: ["configmaps", "secrets"]
+  verbs: ["get", "list"]
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list"]
+
+---
+# RBAC RoleBinding for Backend
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: echolife-backend-rolebinding
+  namespace: horizon-echolife-prod
+subjects:
+- kind: ServiceAccount
+  name: echolife-backend-sa
+  namespace: horizon-echolife-prod
+roleRef:
+  kind: Role
+  name: echolife-backend-role
+  apiGroup: rbac.authorization.k8s.io
+
+---
+# Service for Backend
+apiVersion: v1
+kind: Service
+metadata:
+  name: echolife-backend-service
+  namespace: horizon-echolife-prod
+  labels:
+    app: echolife-backend
+spec:
+  ports:
+  - port: 8000
+    targetPort: 8000
+    protocol: TCP
+    name: http
+  selector:
+    app: echolife-backend
+  type: ClusterIP
+
+---
+# Service for ML Service
+apiVersion: v1
+kind: Service
+metadata:
+  name: echolife-ml-service
+  namespace: horizon-echolife-prod
+  labels:
+    app: echolife-ml-service
+spec:
+  ports:
+  - port: 8001
+    targetPort: 8001
+    protocol: TCP
+    name: ml-http
+  selector:
+    app: echolife-ml-service
+  type: ClusterIP
+
+---
+# Service for Frontend
+apiVersion: v1
+kind: Service
+metadata:
+  name: echolife-frontend-service
+  namespace: horizon-echolife-prod
+  labels:
+    app: echolife-frontend
+spec:
+  ports:
+  - port: 3000
+    targetPort: 3000
+    protocol: TCP
+    name: http
+  selector:
+    app: echolife-frontend
+  type: ClusterIP
+
+---
+# Ingress with TLS
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: echolife-ingress
+  namespace: horizon-echolife-prod
+  annotations:
+    kubernetes.io/ingress.class: nginx
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/ssl-protocols: "TLSv1.3"
+    nginx.ingress.kubernetes.io/ssl-ciphers: "ECDHE-RSA-AES256-GCM-SHA512,DHE-RSA-AES256-GCM-SHA512,ECDHE-RSA-AES256-GCM-SHA384,DHE-RSA-AES256-GCM-SHA384"
+    nginx.ingress.kubernetes.io/server-snippet: |
+      add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+      add_header X-Content-Type-Options "nosniff" always;
+      add_header X-Frame-Options "DENY" always;
+      add_header X-XSS-Protection "1; mode=block" always;
+      add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+    cert-manager.io/cluster-issuer: "letsencrypt-prod"
+spec:
+  tls:
+  - hosts:
+    - app.horizonecholife.com
+    - api.horizonecholife.com
+    secretName: echolife-tls
+  rules:
+  - host: app.horizonecholife.com
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: echolife-frontend-service
+            port:
+              number: 3000
+  - host: api.horizonecholife.com
+    http:
+      paths:
+      - path: /api
+        pathType: Prefix
+        backend:
+          service:
+            name: echolife-backend-service
+            port:
+              number: 8000
+      - path: /ml
+        pathType: Prefix
+        backend:
+          service:
+            name: echolife-ml-service
+            port:
+              number: 8001
+
+---
+# Network Policy for HIPAA Compliance
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: echolife-network-policy
+  namespace: horizon-echolife-prod
+spec:
+  podSelector: {}
+  policyTypes:
+  - Ingress
+  - Egress
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          name: ingress-nginx
+    - podSelector:
+        matchLabels:
+          app: echolife-backend
+    - podSelector:
+        matchLabels:
+          app: echolife-ml-service
+    - podSelector:
+        matchLabels:
+          app: echolife-frontend
+  egress:
+  - to: []
+    ports:
+    - protocol: TCP
+      port: 443
+    - protocol: TCP
+      port: 5432  # PostgreSQL
+    - protocol: TCP
+      port: 6379  # Redis
+    - protocol: UDP
+      port: 53    # DNS
+
+---
+# HorizontalPodAutoscaler for Backend
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: echolife-backend-hpa
+  namespace: horizon-echolife-prod
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: echolife-backend
+  minReplicas: 3
+  maxReplicas: 10
+  metrics:
+  - type: Resource
+    resource:
+      name: cpu
+      target:
+        type: Utilization
+        averageUtilization: 70
+  - type: Resource
+    resource:
+      name: memory
+      target:
+        type: Utilization
+        averageUtilization: 80
+
+---
+# PodDisruptionBudget for High Availability
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: echolife-backend-pdb
+  namespace: horizon-echolife-prod
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: echolife-backend
+
+---
+# PodSecurityPolicy (if PSP is enabled)
+apiVersion: policy/v1beta1
+kind: PodSecurityPolicy
+metadata:
+  name: echolife-psp
+  namespace: horizon-echolife-prod
+spec:
+  privileged: false
+  allowPrivilegeEscalation: false
+  requiredDropCapabilities:
+    - ALL
+  volumes:
+    - 'configMap'
+    - 'emptyDir'
+    - 'projected'
+    - 'secret'
+    - 'downwardAPI'
+    - 'persistentVolumeClaim'
+  runAsUser:
+    rule: 'MustRunAsNonRoot'
+  runAsGroup:
+    rule: 'MustRunAs'
+    ranges:
+      - min: 1000
+        max: 65535
+  seLinux:
+    rule: 'RunAsAny'
+  fsGroup:
+    rule: 'RunAsAny'
